@@ -539,6 +539,7 @@ class HudApp {
         this.needsFuel = false;          // a shown widget uses the fuel level
         this.ethanol = null; this.ethanolAt = 0;  // %, the fuel's ethanol content from the engine unit (ethanol.js)
         this.needsEthanol = false;       // a shown widget uses it
+        this.ethSrc = null;              // ethanol.js EthanolSource: its .note says why there is no value ({{ethanolHead}})
         this.boostPeak = null;           // bar, the highest boost since the last 0-60 run started ({{boostPeak}})
         this.runs = new Runs(ctx.dataDir, this.log);   // the 0-60 timer (runs.js)
         this.runs.onStart = () => { this.boostPeak = null; };
@@ -1039,18 +1040,20 @@ class HudApp {
         const dme = this.config.dme;
         const hasBoost = !!(dme && Array.isArray(dme.boost) && dme.boost.length);
         const hasIntake = !!(dme && Array.isArray(dme.intake) && dme.intake.length);
-        let rd = null, eth = null, busy = false, baro = 101.3, baroAt = 0, intakeAsk = 0, hvAsk = 0, hvMiss = 0, fuelAsk = 0, fuelMiss = 0;
+        let rd = null, eth = null, base = null, busy = false, baro = 101.3, baroAt = 0, intakeAsk = 0, hvAsk = 0, hvMiss = 0, fuelAsk = 0, fuelMiss = 0;
         try {
             // the kit's read-only link: anything but a read (22 / OBD 01) is refused before it leaves the head unit.
             // silentAfter Infinity: never skip a unit that stopped answering; the retry timers below pace that.
             const { ReadOnlyDiag } = require('./kit/readonly-diag');
             const { DidReader } = require('./kit/dids');
-            const link = new ReadOnlyDiag(this.ctx.signals, this.log, { silentAfter: Infinity });
+            // one diagnostic proxy for the whole app: the read-only link and ethanol.js's dynamic identifier share it
+            base = new (require('./kit/diag').Diag)(this.ctx.signals, this.log);
+            const link = new ReadOnlyDiag(this.ctx.signals, this.log, { silentAfter: Infinity, diag: base });
             Promise.resolve().then(() => link.init()).catch((e) => this.log.info('engine unit link not available: ' + (e && e.message || e)));
             rd = new DidReader(link, { ecu: (dme && dme.ecu) || 18 });
         } catch (e) { this.log.info('engine unit boost off: ' + (e && e.message || e)); return; }
         // the ethanol content ({{ethanol}}): ethanol.js, asked only while a shown widget uses it
-        try { eth = new (require('./ethanol').EthanolSource)(this.ctx.signals, this.log, dme); } catch (e) { this.log.info('ethanol off: ' + (e && e.message || e)); }
+        try { eth = new (require('./ethanol').EthanolSource)(this.ctx.signals, this.log, dme, { diag: base }); this.ethSrc = eth; } catch (e) { this.log.info('ethanol off: ' + (e && e.message || e)); }
         this.dmeTimer = setInterval(() => this._guard('engine unit boost', () => {
             const now = Date.now();
             const wantBoost = hasBoost && this.needsBoost && now - this.boostFesAt >= FRESH_MS;
@@ -1839,6 +1842,8 @@ class HudApp {
                 return String(Math.round(this._us('power') ? kw * 1.341 : kw));
             }
             case 'hvSoc': { const v = this._raw('hvSoc'); return isNum(v) ? String(Math.round(v)) : '--'; }
+            // the ETHANOL box's header: the word while a value shows, else why there is none (ethanol.js notes)
+            case 'ethanolHead': { if (isNum(this._raw('ethanol'))) return 'ETHANOL'; const n = this.ethSrc ? this.ethSrc.note : 'OFF'; return n ? 'ETH: ' + n : 'ETHANOL'; }
             case 'ethanol': { const v = this._raw('ethanol'); return isNum(v) ? String(Math.round(v)) : '--'; }
             case 'fuelPct': { const v = this._raw('fuel'); return isNum(v) ? String(Math.round(v * 100)) : '--'; }
             case 'ambientN': { const v = this._raw('ambient'); return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) : '--'; }

@@ -26,6 +26,13 @@
  *   const eth = new EthanolSource(ctx.signals, log, config.dme);
  *   if (eth.due(now)) { const v = await eth.poll(didReader, now); }   // % or null; one request chain at a time
  *
+ * eth.note says why there is no value, short enough for a box header ({{ethanolHead}} shows "ETH: <note>"):
+ *   START     not asked yet                      NO CFG    no addresses in app.json and no standard value
+ *   NO LINK   no diagnostic link in this app     ID NONE   the program id (22 F1 01) got no answer; ID 7Fxx = refused
+ *   ROM xxxx  another program family (xxxx)      DEF xx    the dynamic identifier was refused (NRC xx; NONE = no answer)
+ *   RD xx     the read was refused / NONE / LEN  PCT xx    the byte read is no percentage (hex)      ERR  an exception
+ * '' once a value was read.
+ *
  * Pure helpers (svkFamilies, defineRequest, parseRead) are exported for the tests.
  */
 
@@ -104,6 +111,7 @@ class EthanolSource {
         this.nextAt = 0;
         this.state = this.ram ? 'identify' : 'standard';
         this.did = null; this.errors = 0; this.stdMiss = 0; this.source = ''; this.said = {};
+        this.note = 'START';
     }
 
     due(now) { return now >= this.nextAt; }
@@ -118,14 +126,15 @@ class EthanolSource {
             this.diag = d;
             await d.init();
         }
-        return this.diag.p && this.diag.available ? this.diag : null;
+        return this.diag.p ? this.diag : null;
     }
 
     _ask(diag, sid, data, timeoutMs, accept) {
         return diag.physical(this.ecu, sid, data, timeoutMs, accept).catch(() => null);
     }
 
-    _fail(now, why) {
+    _fail(now, why, note) {
+        this.note = note || 'ERR';
         const wait = BACKOFF_MS[Math.min(this.errors, BACKOFF_MS.length - 1)];
         this.errors++;
         this.state = 'identify'; this.did = null;
@@ -138,16 +147,18 @@ class EthanolSource {
     async _ram(now) {
         let diag;
         try { diag = await this._link(); } catch (e) { this._say('nolink', 'no diagnostic link (' + (e && e.message || e) + ')'); this.ram = null; return undefined; }
-        if (!diag) { this.nextAt = now + EVERY_MS; return null; }       // car asleep / transport not up yet
+        if (!diag) { this.note = 'NO LINK'; this.nextAt = now + EVERY_MS; this._say('nolink2', 'the diagnostic link is not up (' + (this.diag.error || 'no proxy yet') + ')'); return null; }
         if (this.state === 'rom' && now >= this.romAt) this.state = 'identify';
         if (this.state === 'rom') return undefined;
         if (this.state === 'identify') {
             if (this.ram.family) {
-                const reply = await this._ask(diag, 0x22, [0xF1, 0x01], 2000, (u) => (u[0] === 0x62 && u[1] === 0xF1 && u[2] === 0x01) || (u[0] === 0x7F && u[1] === 0x22));
-                if (!reply || reply[0] !== 0x62) return this._fail(now, 'the program id was not read');
-                const fam = svkFamilies(reply);
+                const svk = (n) => this._ask(diag, 0x22, [0xF1, n], 3000, (u) => (u[0] === 0x62 && u[1] === 0xF1 && u[2] === n) || (u[0] === 0x7F && u[1] === 0x22));
+                const reply = await svk(0x01);
+                if (!reply || reply[0] !== 0x62) return this._fail(now, 'the program id was not read', reply ? 'ID 7F' + hex2(reply[2]) : 'ID NONE');
+                let fam = svkFamilies(reply);
+                if (fam.indexOf(this.ram.family) < 0) fam = fam.concat(svkFamilies(await svk(0x02)));      // the second SVK, as perea_mhd_flex asks both
                 if (fam.indexOf(this.ram.family) < 0) {
-                    this.state = 'rom'; this.romAt = now + ROM_RETRY_MS;
+                    this.state = 'rom'; this.romAt = now + ROM_RETRY_MS; this.note = 'ROM ' + (fam[0] || 'NONE');
                     this._say('rom ' + fam.join(), 'the addresses are for program family ' + this.ram.family + ', this engine unit has ' + (fam.join(', ') || 'none readable') + ': not used');
                     return undefined;
                 }
@@ -162,9 +173,9 @@ class EthanolSource {
                 await this._ask(diag, 0x2C, [0x03].concat(b), 1500, acc(0x03));       // 7F 2C 31 (none to forget) is fine
                 const reply = await this._ask(diag, 0x2C, defineRequest(did, this.ram), 1500, acc(0x02));
                 if (reply && reply[0] === 0x6C) this.did = did;
-                else nrc = reply ? 'NRC ' + hex2(reply[2]) : 'no reply';
+                else nrc = reply ? hex2(reply[2]) : 'NONE';
             }
-            if (!this.did) return this._fail(now, 'the dynamic identifier was refused: ' + nrc);
+            if (!this.did) return this._fail(now, 'the dynamic identifier was refused: ' + nrc, 'DEF ' + nrc);
             this.state = 'read';
         }
         const b = hexBytes(this.did, 2), n = this.ram.can ? 2 : 1;
@@ -173,11 +184,11 @@ class EthanolSource {
         if (!r.ok) {
             // 7F 22 31 after an ignition cycle, or MHD's app cleared / someone redefined it: define again, at once
             if (r.nrc === 0x31 || r.why === 'length') { this.state = 'define'; this.did = null; this.nextAt = now + 500; return null; }
-            return this._fail(now, r.why);
+            return this._fail(now, r.why, 'RD ' + (r.nrc != null ? hex2(r.nrc) : r.why === 'no reply' ? 'NONE' : 'BAD'));
         }
         const v = this.ram.use === 'can' ? (r.can !== null ? r.can : r.active) : (r.active !== null ? r.active : r.can);
-        if (v === null) return this._fail(now, 'not a percentage (' + bytesHex(reply.slice(3)) + ')');
-        this.errors = 0; this.source = 'memory ' + this.did;
+        if (v === null) return this._fail(now, 'not a percentage (' + bytesHex(reply.slice(3)) + ')', 'PCT ' + hex2(reply[3]));
+        this.errors = 0; this.source = 'memory ' + this.did; this.note = '';
         this._say('ok ram', v + ' % from the engine unit\'s memory (identifier ' + this.did + ', active ' + r.active + ', CAN ' + r.can + ')');
         this.nextAt = now + EVERY_MS;
         return v;
@@ -187,6 +198,10 @@ class EthanolSource {
     async poll(rd, now) {
         now = now || Date.now();
         this.nextAt = now + EVERY_MS;                     // whatever happens below, never sooner than this
+        try { return await this._poll(rd, now); } catch (e) { this.note = 'ERR'; this._say('err ' + (e && e.message), 'error: ' + (e && e.stack || e)); return null; }
+    }
+
+    async _poll(rd, now) {
         if (this.ram) {
             const v = await this._ram(now);
             if (v !== undefined) return v;
@@ -194,10 +209,11 @@ class EthanolSource {
         if (!rd || !this.candidates.length) { this.nextAt = now + RETRY_MS; return null; }
         const v = await rd.value('ethanol', this.candidates);
         if (typeof v === 'number' && isFinite(v)) {
-            this.stdMiss = 0; this.source = 'standard';
+            this.stdMiss = 0; this.source = 'standard'; this.note = '';
             this._say('ok std', v.toFixed(0) + ' % from the engine unit (standard identifier)');
             return v;
         }
+        if (!this.ram) this.note = 'NO CFG';
         if (++this.stdMiss >= 3) {
             this.nextAt = now + (this.state === 'rom' ? Math.min(RETRY_MS, ROM_RETRY_MS) : RETRY_MS);
             this._say('none', 'the engine unit gives no standard ethanol value (OBD 52 / F452)' + (this.ram ? '' : ' and config.dme.ethanolRam has no addresses') + '; asked again every 5 min');

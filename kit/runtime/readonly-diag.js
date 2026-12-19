@@ -57,7 +57,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 class ReadOnlyDiag {
     constructor(signals, log, opts) {
-        const diag = new Diag(signals, log);
+        const diag = (opts && opts.diag) || new Diag(signals, log);     // opts.diag: the app's one proxy, shared (shared/hud.js)
         diag.quiet = true;            // polling: the requests aren't logged one by one
         // the transport is busy now and then (other apps and BMW's own services use it too): try again
         // soon (100, 200, 300, 400 ms) instead of after seconds, and count it rather than log each one
