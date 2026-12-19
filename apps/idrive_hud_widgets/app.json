@@ -24,6 +24,7 @@
     "page.js",
     "previews.js",
     "sensors.js",
+    "ethanol.js",
     "waze.js",
     "badges.js",
     "screen.js",
