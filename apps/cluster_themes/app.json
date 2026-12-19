@@ -1479,8 +1479,8 @@
       "ethanolRam": {
         "comment": "Ethanol content for {{ethanol}} from an MHD flex-fuel ROM (shared/ethanol.js): the RAM addresses of MHD's 'Ethanol Content (Active)' and '(CAN)', 4 bytes as hex each, one byte in % each. ROM dependent: only used on the program family named here (the two id bytes of the engine unit's program id, e.g. 5C64 from 00005C64144606). Empty active = off, then only the standard OBD PID 52 is asked. use: active (what the tune runs on) or can (the sensor).",
         "family": "5C64",
-        "active": "",
-        "can": "",
+        "active": "B00060C2",
+        "can": "B00060D2",
         "use": "active"
       }
     },
