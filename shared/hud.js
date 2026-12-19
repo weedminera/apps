@@ -382,6 +382,7 @@ const HV_SOC = { ecu: 0x07, did: 'DDBC', bytes: 2, at: 0, factor: 0.1, offset: 0
 // cauliflowermossgrape's Live Data lists it (apps/live_data/std.js, MIT). A % needs no tank size; the car's own fuel
 // signal is litres only. Whether BMW engine units answer it is not known yet (Nov 11 2026): without an answer the
 // gauge falls back to litres / the "tankLitres" setting.
+const PEAK_IDS = ['oil', 'coolant', 'intake', 'boost'];   // the sensors {{slotPeak}} keeps a maximum of
 const ETHANOL_STALE_MS = 30000;    // {{ethanol}} reads -- once the engine unit has given none for this long
 const FUEL_OBD = { obd: '2F', bytes: 1, at: 0, factor: 100 / 255, offset: 0, min: 0, max: 100, timeoutMs: 1000 };
 const FUEL_EVERY_MS = 10000, FUEL_RETRY_MS = 300000, FUEL_STALE_MS = 60000;
@@ -541,6 +542,7 @@ class HudApp {
         this.needsEthanol = false;       // a shown widget uses it
         this.ethSrc = null;              // ethanol.js EthanolSource: its .note says why there is no value ({{ethanolHead}})
         this.boostPeak = null;           // bar, the highest boost since the last 0-60 run started ({{boostPeak}})
+        this.peaks = {};                 // the highest oil / coolant / intake / boost since the app started (this drive): {{slotPeak:<slot>}}
         this.runs = new Runs(ctx.dataDir, this.log);   // the 0-60 timer (runs.js)
         this.runs.onStart = () => { this.boostPeak = null; };
         this.tripKm = 0;                 // this drive (since the app started with the car): km driven and
@@ -1791,6 +1793,14 @@ class HudApp {
             if (kind === 'slotHeadU') { const u = sn && !sn.suffix ? this.sensorUnit(sn) : ''; return sn ? sn.head + (u ? ' ' + u : '') : ''; }
             if (kind === 'slotUnit') return this.sensorUnit(sn);
             if (kind === 'slotSuffix') return sn && sn.suffix ? sn.suffix : '';
+            // the slot's highest value this drive (oil, coolant, intake, boost; '' for other sensors) and its label
+            if (kind === 'slotPeakL') return sn && PEAK_IDS.indexOf(sn.id) >= 0 ? 'MAX' : '';
+            if (kind === 'slotPeak') {
+                if (!sn || PEAK_IDS.indexOf(sn.id) < 0) return '';
+                const v = this.peaks[sn.id];
+                if (sn.id === 'boost') return usP ? fix(isNum(v) ? v * 14.5038 : v, 1) : fix(v, 2);
+                return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) + '\u00b0' : '--';
+            }
         }
         if (tok.indexOf('tyreP:') === 0) { const v = this._tyre('p', tok.slice(6)); return isNum(v) ? (usP ? fix(v * 14.5038, 0) : fix(v, 1)) : '--'; }
         if (tok.indexOf('tyreT:') === 0) { const v = this._tyre('t', tok.slice(6)); return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) : '--'; }
@@ -2653,6 +2663,10 @@ class HudApp {
         this._gTick(now);
         const b = this._boost();
         if (isNum(b) && (!isNum(this.boostPeak) || b > this.boostPeak)) this.boostPeak = b;
+        PEAK_IDS.forEach((id) => {
+            const v = id === 'boost' ? b : this._raw(id);
+            if (isNum(v) && (!isNum(this.peaks[id]) || v > this.peaks[id])) this.peaks[id] = v;
+        });
         if (!this.client.ready) return;
         // shift light: blink the whole bar at 8 Hz once the rpm reaches the redline
         const rpm = this._raw('rpm');
@@ -2716,6 +2730,11 @@ class HudApp {
             // over its warning limit: the value flashes in the shift red
             // ("warnFlash": false: not on a tile that turns red itself, the Dyno theme's)
             if (w.warnFlash !== false && this._warning(w) && Math.floor(now / WARN_FLASH_MS) % 2 === 0) role = 'hot';
+            // "peakWarn": a {{slotPeak}} (and its label) stays red, not flashing, once this drive's highest went over the warning limit
+            if (w.peakWarn && w.slot) {
+                const id = (this.slotSensor(this.activeName, w.slot, this.layoutSlots) || {}).id, lim = WARN[id] ? Number(this.setting(WARN[id])) : 0;
+                if (lim > 0 && isNum(this.peaks[id]) && this.peaks[id] > lim) role = 'hot';
+            }
             const key = s + '|' + role;
             if (!force && key === x.last) return;
             x.last = key; x.lastPaint = now;
