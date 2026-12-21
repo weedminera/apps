@@ -457,7 +457,8 @@
       "text": "{{speed}}",
       "font": "value",
       "color": "fg",
-      "align": "right"
+      "align": "right",
+      "rate": 100
     },
     {
       "id": "speed_unit",
