@@ -2,6 +2,10 @@
 
 Newest first. Dates are when the build was pushed.
 
+## Dec 24 2026
+
+- **Cluster Themes 0.19.12:** Track redraws the speed every 100 ms instead of 200 ms. The version number goes up so the Store on the car sees a new build and installs it. Before, every push stayed 0.19.11, and Update kept the old copy. Not yet tested on a car.
+
 ## Nov 28 2026
 
 - **Cluster Themes 0.19.11, HUD Widgets 0.15.10:** a **Power** setting in Cluster Themes (issue #37): hp or kW, whatever the speed unit. It starts on Match speed (hp with mph, kW with km/h), so nothing changes until you pick one. The Map tab and the README now use the new name of robertnisipeanu's app, Maps on cluster (it was Waze on Cluster). Not yet tested on a car.
