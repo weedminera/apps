@@ -409,6 +409,7 @@ const KNOCK_MEAN = { did: '554C', bytes: 1, at: 0, signed: true, factor: 0.375, 
 const LPFP = [
     { did: '58F3', bytes: 2, at: 0, factor: 0.001, offset: 0, min: 0.3, max: 20, timeoutMs: 800 },                 // 0.1 kPa -> bar
 ];
+const LOCK_STORM = 3, LOCK_STORM_MS = 6000;   // _lockSeen
 const DME_RETRY_MS = 2000;   // knock / LPFP after three misses in a row: asked this often, not every read
 const LPFP_LOG_MS = 10000;
 const LPFP_EVERY_MS = 1000, LPFP_STALE_MS = 6000;
@@ -976,6 +977,7 @@ class HudApp {
             if (name !== this.target) return;
             this.targetState = { state, holder, reason };
             if (!tag) this._event('T ' + state + (holder ? ' ' + holder : '') + (reason && reason !== state ? ': ' + reason : ''));
+            if (!tag && state === 'waiting' && /slot locked/.test(reason || '')) this._guard('lock storm', () => this._lockSeen());
             this.log.info('target ' + name + tag + ' ' + state + (holder ? ' (holder ' + holder + ')' : '') + (reason ? ': ' + reason : ''));
             this._statusSoon();
         });
@@ -1265,13 +1267,15 @@ class HudApp {
             const c = new ClusterRender(this.ctx.spec.id + '_probe', this.socketPath);
             c.on('target', (name, state, holder, reason) => {
                 if (name !== 'map') return;
-                this._event('M ' + state + (holder ? ' ' + holder : '') + (reason && reason !== state ? ': ' + reason : ''));
+                const what = state + (holder ? ' ' + holder : '') + (reason && reason !== state ? ': ' + reason : '');
+                this._event('M ' + what);
+                this.probeNow = what; this.probeSince = Date.now(); this.probeCount[what] = (this.probeCount[what] || 0) + 1;
                 this.log.info('map probe: target map ' + state + (holder ? ' (holder ' + holder + ')' : '') + (reason ? ': ' + reason : ''));
             });
             c.on('refused', (op, ref, reason) => this._event('M refused ' + op + ': ' + reason));
             c.effect({ target: 'map', klass: 'content', z: 0, x: 344, y: 40, w: 400, h: 400, fs: PROBE_FS });
             c.connect();
-            this.probe = c;
+            this.probe = c; this.probeCount = {}; this.probeNow = 'no answer yet'; this.probeSince = Date.now(); this.probeLocks0 = this.panelLocks || 0;
             this._event('M probe on');
         } else if (!on && this.probe) {
             this.probe.close(); this.probe = null;
@@ -1281,6 +1285,7 @@ class HudApp {
 
     stop() {
         if (this.probe) { this.probe.close(); this.probe = null; }
+        clearTimeout(this.lockTimer);
         clearInterval(this.tickTimer);
         clearInterval(this.themeTimer);
         clearInterval(this.statusTimer);
@@ -1375,8 +1380,37 @@ class HudApp {
     /** fn(text) whenever the status line changes. */
     onStatus(fn) { this.statusListeners.push(fn); if (this.lastStatus) fn(this.lastStatus); }
 
+    /**
+     * The display locked the panel's slot ("slot locked"). A warning locks it once for 2-9 s. In M Track (M Mode
+     * button held, center display off) the G80's cluster locks it about every 1.3 s for 0.7 s, so the theme and
+     * BMW's view alternate (car test Dec 25 2026; cluster-render only obeys, a map into a locked slot is refused).
+     * LOCK_STORM locks within LOCK_STORM_MS: step aside (BMW's view, steady) for 30 s, then try again; a try that
+     * is locked twice at once steps aside for twice as long (up to 4 min). A drive mode change tries at once.
+     */
+    _lockSeen() {
+        const now = Date.now();
+        this.panelLocks = (this.panelLocks || 0) + 1;
+        this.lockTimes = (this.lockTimes || []).filter((t) => now - t < LOCK_STORM_MS).concat([now]);
+        const again = this.lockHoldMs && now - (this.lockHoldEnd || 0) < LOCK_STORM_MS;     // just back from a hold
+        if (this.lockTimes.length < (again ? 2 : LOCK_STORM)) return;
+        this.lockHoldMs = again ? Math.min(this.lockHoldMs * 2, 240000) : 30000;
+        this.lockHoldEnd = now + this.lockHoldMs; this.lockTimes = [];
+        this._event('locks in a row: BMW\'s view for ' + this.lockHoldMs / 1000 + ' s');
+        this.log.info('the display locks the cluster again and again (M Track?): stepping aside for ' + this.lockHoldMs / 1000 + ' s');
+        clearTimeout(this.lockTimer);
+        this.lockTimer = setTimeout(() => this._guard('lock retry', () => { this._event('trying the cluster again'); this._rebuild(); }), this.lockHoldMs);
+        this._rebuild();
+    }
+    /** Back at once (a drive mode change: M Track may be over). */
+    _lockRetry() {
+        if (!(this.lockHoldEnd > Date.now())) return;
+        clearTimeout(this.lockTimer); this.lockHoldEnd = Date.now(); this.lockHoldMs = 0;
+        this._event('trying the cluster again'); this._rebuild();
+    }
+
     /** The layout name to show now: per drive mode when that's on and known, else the plain setting. */
     _layoutName() {
+        if (this.lockHoldEnd > Date.now() && this.target === 'panel') return 'off';
         if (this.screen && this.screen.yielded) return 'off';
         if (this.claimBy) return 'off';
         if (this.vstate.hold()) return 'off';           // the switch-off guard (_vehKeep keeps what is up at 8)
@@ -1552,6 +1586,7 @@ class HudApp {
         if (this.demoKeep) { this.demoKeep.mode = m; this.demoKeep.variant = variant; this.demoKeep.phev = phev; return; }   // the demo show has the mode; kept for after
         if (m === this.driveMode && variant === this.driveVariant && phev === this.drivePhev) return;
         this._event('mode ' + MODE_NAME[m] + (variant ? ' ' + variant : ''));
+        this._lockRetry();
         this.log.info('drive mode ' + MODE_NAME[m] + (variant ? ' ' + variant : '') + (phev ? ' (' + phev + ')' : '') + ' (' + raw + ')');
         this.driveMode = m; this.driveVariant = variant; this.drivePhev = phev;
         if (this._layoutName() !== this.activeName) this._rebuild(); else this._status();
@@ -1611,6 +1646,8 @@ class HudApp {
     eventLines() {
         if (!this.events) this.events = this._eventsLoad();
         const dme = this.dmeDiag ? ['Engine unit: ' + this.dmeDiag] : [];
+        if (this.probe) dme.unshift('Map test: now ' + this.probeNow + ' for ' + Math.round((Date.now() - this.probeSince) / 1000) + ' s; seen: '
+            + (Object.keys(this.probeCount).map((k) => k + ' x' + this.probeCount[k]).join(', ') || 'nothing') + '; panel locked x' + ((this.panelLocks || 0) - this.probeLocks0));
         if (!this.events.length) return dme;
         return dme.concat(['Cluster events (' + (this.eventCount || 0) + ' since start), newest first:']).concat(this.events.slice(0, EVENTS_SHOWN));
     }

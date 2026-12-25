@@ -625,8 +625,8 @@ class Page {
         const colW = (CW - 24) / 2, half = Math.ceil(keys.length / 2);
         // issue #8: the drive mode check (raw signal values, only the signals this app listens to: cfg.modeCheck)
         // under the right column while "Change with the drive mode" is on
-        const diag = (this.hud.modeDiagLines ? this.hud.modeDiagLines(this.cfg.modeCheck || []) : [])
-            .concat(this.hud.eventLines ? this.hud.eventLines() : []);    // what the cluster did (hud.js _event)
+        const diag = (this.hud.eventLines ? this.hud.eventLines() : [])       // first: the room below is short
+            .concat(this.hud.modeDiagLines ? this.hud.modeDiagLines(this.cfg.modeCheck || []) : []);    // what the cluster did (hud.js _event)
         // the page's room depends on the screen (bottom 512 without extra room below it): compact rows (46 high,
         // 52 apart) when the full ones, the drive mode check and the status line don't all fit, tight ones (40, 46)
         // when even those don't, and last one more row on the left with the rows 44 apart, so the check has room
