@@ -405,6 +405,7 @@ const LPFP = [
     { obd: '0A', bytes: 1, at: 0, factor: 0.03, offset: 0, min: 0.5, max: 8, timeoutMs: 800 },
 ];
 const LPFP_EVERY_MS = 1000, LPFP_STALE_MS = 4000;
+const EVENTS_KEPT = 40, EVENTS_SHOWN = 8;   // cluster events kept (file) and shown on the Settings tab
 const LOW_PEAKS = ['knock', 'lpfp'];   // peaks kept as the lowest this drive (most retard, the pressure's dip)
 const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000;
 const FUEL_OBD = { obd: '2F', bytes: 1, at: 0, factor: 100 / 255, offset: 0, min: 0, max: 100, timeoutMs: 1000 };
@@ -625,7 +626,7 @@ class HudApp {
         this.testAt = null;              // the shift-light test's start (Date.now()), while it runs
         this.nightOn = false;            // the layout was built with the night colours (nightDim)
 
-        this.vstate = new VehicleState(this.log, () => this._guard('vehicle state', () => this._vehicleState()));
+        this.vstate = new VehicleState(this.log, () => this._guard('vehicle state', () => { this._event('vehicle state ' + this.vstate.text()); this._vehicleState(); }));
         this.cue = new ShiftCue(ctx.dataDir, this.log);
         this.slotBumps = {};             // { slot id: sensor id }: a hot temperature shown there for now (smart_temps.js)
         this._setupVehicleData();
@@ -928,6 +929,11 @@ class HudApp {
             const same = old && old.state === state;
             const st = { state, reason, since: same ? old.since : Date.now(), long: same ? old.long : false };
             this.layerStates.set(key, st);
+            // the cluster's own events for the Settings tab: a layer leaving or reaching "shown" (each connection's
+            // first layer only, the rest follow it)
+            if (!same && (state === 'shown' || (old && old.state === 'shown')) && ref === (this._layerRefs().find((r) => r.ci === ci) || {}).ref) {
+                this._event('L' + tag + ' ' + state + (reason ? ': ' + reason : ''));
+            }
             const name = () => { const w = this._widgetOf(ci, ref); return 'layer ' + ref + tag + (w ? ' (' + w + ')' : ''); };
             if (state === 'error' || (state === 'waiting' && !same)) this.log.warn(name() + ' ' + state + (reason ? ': ' + reason : ''));
             if (state === 'stalled' && !same) {
@@ -949,6 +955,7 @@ class HudApp {
         c.on('target', (name, state, holder, reason) => {
             if (name !== this.target) return;
             this.targetState = { state, holder, reason };
+            this._event('T' + tag + ' ' + state + (holder ? ' ' + holder : '') + (reason && reason !== state ? ': ' + reason : ''));
             this.log.info('target ' + name + tag + ' ' + state + (holder ? ' (holder ' + holder + ')' : '') + (reason ? ': ' + reason : ''));
             this._statusSoon();
         });
@@ -1009,6 +1016,7 @@ class HudApp {
         this.statusTimer = setInterval(() => this._guard('status', () => this._status()), 5000);
         if (this.target === 'hud') this.claimTimer = setInterval(() => this._guard('hud claim', () => this._hudClaim()), CLAIM_MS);
         this._status();
+        this._event('app started');
         this._startDme();
         if (this.waze) { this.waze.start(); this._wazeWant(); }
         this.screen.start();
@@ -1440,6 +1448,7 @@ class HudApp {
         phev = phev || null;
         if (this.demoKeep) { this.demoKeep.mode = m; this.demoKeep.variant = variant; this.demoKeep.phev = phev; return; }   // the demo show has the mode; kept for after
         if (m === this.driveMode && variant === this.driveVariant && phev === this.drivePhev) return;
+        this._event('mode ' + MODE_NAME[m] + (variant ? ' ' + variant : ''));
         this.log.info('drive mode ' + MODE_NAME[m] + (variant ? ' ' + variant : '') + (phev ? ' (' + phev + ')' : '') + ' (' + raw + ')');
         this.driveMode = m; this.driveVariant = variant; this.drivePhev = phev;
         if (this._layoutName() !== this.activeName) this._rebuild(); else this._status();
@@ -1466,6 +1475,42 @@ class HudApp {
             if (!this.diagTimer) this.diagTimer = setTimeout(() => { this.diagTimer = null; try { this._status(); } catch (e) { /* next status */ } }, 500);
         } catch (e) { /* a diagnostic never stops the app */ }
     }
+    /**
+     * The last cluster events (cluster-render's target states and our first layer per connection going in or out of
+     * "shown"), newest first, with the local clock to the tenth of a second, for the Settings tab: what the cluster did
+     * while the center screen was off (M Mode Track, Dec 25 2026: the theme and BMW's cluster took turns about every
+     * 0.6 s). Kept in <data>/cluster-events.json too, so an app restart in between shows as well. Never throws.
+     */
+    _event(text) {
+        try {
+            const off = tz.offset(this.ctx.settings.item('timeZone') ? this.setting('timeZone') : TZ_AUTO);
+            const n = new Date(Date.now() + (isNum(off) ? off : isNum(this.config.utcOffsetMinutes) ? this.config.utcOffsetMinutes : 0) * 60000);
+            const p2 = (x) => ('0' + x).slice(-2);
+            const t = p2(n.getUTCHours()) + ':' + p2(n.getUTCMinutes()) + ':' + p2(n.getUTCSeconds()) + '.' + Math.floor(n.getUTCMilliseconds() / 100);
+            if (!this.events) this.events = this._eventsLoad();
+            this.events.unshift(t + ' ' + text);
+            this.events.length = Math.min(this.events.length, EVENTS_KEPT);
+            this.eventCount = (this.eventCount || 0) + 1;
+            if (!this.eventSaveT) this.eventSaveT = setTimeout(() => {
+                this.eventSaveT = null;
+                try { fs.writeFileSync(path.join(this.ctx.dataDir, 'cluster-events.json'), JSON.stringify(this.events)); } catch (e) { /* not kept */ }
+            }, 2000);
+            if (!this.diagTimer) this.diagTimer = setTimeout(() => { this.diagTimer = null; try { this._status(); } catch (e) { /* next status */ } }, 500);
+        } catch (e) { /* a diagnostic never stops the app */ }
+    }
+    _eventsLoad() {
+        try {
+            const a = JSON.parse(fs.readFileSync(path.join(this.ctx.dataDir, 'cluster-events.json'), 'utf8'));
+            return Array.isArray(a) ? a.slice(0, EVENTS_KEPT).concat([]) : [];
+        } catch (e) { return []; }
+    }
+    /** The Settings tab's lines: "Cluster events (N since start)" and the newest first. */
+    eventLines() {
+        if (!this.events) this.events = this._eventsLoad();
+        if (!this.events.length) return [];
+        return ['Cluster events (' + (this.eventCount || 0) + ' since start), newest first:'].concat(this.events.slice(0, EVENTS_SHOWN));
+    }
+
     /**
      * The drive mode check's lines for the Settings tab (one per signal), [] while byMode is off. names: the
      * candidates the app listens to (its app.json; main.js gives them to the page), so none shows "--" for ever.
