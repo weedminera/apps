@@ -424,8 +424,6 @@ const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 5000, KNOCK_MIN_RPM = 500, KNOCK_LO
  * (MHD's sign) a_i - mean(a) - R. At idle all six angles are equal and R is 0, so all six read 0.0 like MHD.
  * Unverified against MHD under load: the log line "knock:" gives the angles, R and the six corrections.
  */
-// the flicker test's box (_mapProbe): green with a white diagonal stripe, plainly not BMW's map
-const PROBE_FS = 'precision mediump float;\nvarying vec2 v_uv;\nvoid main() {\n    float d = abs(v_uv.x - v_uv.y);\n    gl_FragColor = d < 0.06 ? vec4(1.0) : vec4(0.0, 0.45, 0.15, 1.0);\n}\n';
 const KNOCK_DIDS = KNOCK_CYL.map((c) => parseInt(c.did, 16)).concat([0x554C]);
 const FUEL_OBD = { obd: '2F', bytes: 1, at: 0, factor: 100 / 255, offset: 0, min: 0, max: 100, timeoutMs: 1000 };
 const FUEL_EVERY_MS = 10000, FUEL_RETRY_MS = 300000, FUEL_STALE_MS = 60000;
@@ -656,7 +654,6 @@ class HudApp {
             if (['hudLayout', 'inComfort', 'inSport', 'inEco', 'inHybrid', 'inElectric', 'byMode'].indexOf(key) >= 0 && this.screen.yielded) this.screen.release();
             if (PLACE_KEYS.indexOf(key) >= 0) this._guard('place', () => this._place());
             else if (LIVE_KEYS.indexOf(key) >= 0) this.widgets.forEach((x) => { x.last = null; });
-            else if (key === 'mapProbe') this._guard('map probe', () => this._mapProbe());
             else if (key === 'autoStart') { /* read by main.js at the next start only */ }
             else if (key !== 'demo') this._rebuild(); else this._status();
         });
@@ -1027,7 +1024,6 @@ class HudApp {
         this.log.info('connecting to cluster-render at ' + this.socketPath);
         this.started = true;
         this.clients.forEach((c) => c.connect());
-        this._guard('map probe', () => this._mapProbe());
         this.tickTimer = setInterval(() => this._guard('tick', () => this._tick()), TICK_MS);
         // Auto theme: check for sunrise / sunset once a minute; the status line too
         this.themeTimer = setInterval(() => this._guard('theme check', () => {
@@ -1227,12 +1223,13 @@ class HudApp {
             return out;
         };
         const okAng = (a) => a.every((v) => v >= -40 && v <= 70);
+        if (this.knockMulti === false && this.knockMultiRetry && Date.now() >= this.knockMultiRetry) { this.knockMulti = undefined; this.knockMultiMiss = 0; this.knockMultiRetry = 0; }
         if (this.knockMulti !== false && rd.diag && typeof rd.diag.readMany === 'function') {
             let u = null;
             try { u = await rd.diag.readMany(rd.ecu, KNOCK_DIDS, 1000); } catch (e) { u = null; }
             if (!u || !u.length) {
                 this.knockMultiMiss = (this.knockMultiMiss || 0) + 1;
-                if (this.knockMultiMiss >= 2) { this.knockMulti = false; this.knockMode = 'one-moment read: no reply'; this.log.info('knock: no reply to the seven-identifier request; asked one by one'); }
+                if (this.knockMultiMiss >= 2) { this.knockMulti = false; this.knockMultiRetry = Date.now() + 30000; this.knockMode = 'one-moment read: no reply'; this.log.info('knock: no reply to the seven-identifier request; asked one by one'); }
             } else this.knockMultiMiss = 0;
             if (u && u.length) {
                 const lens = {}; KNOCK_DIDS.forEach((d) => { lens[d] = d === 0x554C ? 1 : 2; });
@@ -1256,35 +1253,7 @@ class HudApp {
         return done(R, okAng(ang) ? ang : null, 'one by one');
     }
 
-    /**
-     * Flicker test (setting mapProbe): a plain box on cluster-render's "map" target, on a connection of its own, and
-     * its target events in the Settings tab's list as "M ...". In M Track the display locks the panel's slot about
-     * every 1.3 s ("slot locked"); if the map's slot stays shown meanwhile, the theme can move there.
-     */
-    _mapProbe() {
-        const on = this.setting('mapProbe') === true && this.target === 'panel' && this.started;
-        if (on && !this.probe) {
-            const c = new ClusterRender(this.ctx.spec.id + '_probe', this.socketPath);
-            c.on('target', (name, state, holder, reason) => {
-                if (name !== 'map') return;
-                const what = state + (holder ? ' ' + holder : '') + (reason && reason !== state ? ': ' + reason : '');
-                this._event('M ' + what);
-                this.probeNow = what; this.probeSince = Date.now(); this.probeCount[what] = (this.probeCount[what] || 0) + 1;
-                this.log.info('map probe: target map ' + state + (holder ? ' (holder ' + holder + ')' : '') + (reason ? ': ' + reason : ''));
-            });
-            c.on('refused', (op, ref, reason) => this._event('M refused ' + op + ': ' + reason));
-            c.effect({ target: 'map', klass: 'content', z: 0, x: 344, y: 40, w: 400, h: 400, fs: PROBE_FS });
-            c.connect();
-            this.probe = c; this.probeCount = {}; this.probeNow = 'no answer yet'; this.probeSince = Date.now(); this.probeLocks0 = this.panelLocks || 0;
-            this._event('M probe on');
-        } else if (!on && this.probe) {
-            this.probe.close(); this.probe = null;
-            this._event('M probe off');
-        }
-    }
-
     stop() {
-        if (this.probe) { this.probe.close(); this.probe = null; }
         clearTimeout(this.lockTimer);
         clearInterval(this.tickTimer);
         clearInterval(this.themeTimer);
@@ -1384,7 +1353,8 @@ class HudApp {
      * The display locked the panel's slot ("slot locked"). A warning locks it once for 2-9 s. In M Track (M Mode
      * button held, center display off) the G80's cluster locks it about every 1.3 s for 0.7 s, so the theme and
      * BMW's view alternate (car test Dec 25 2026; cluster-render only obeys, a map into a locked slot is refused).
-     * LOCK_STORM locks within LOCK_STORM_MS: step aside (BMW's view, steady) for 30 s, then try again; a try that
+     * A test box on the "map" target was locked the whole time too (waiting: slot locked for 43 s), so nothing of
+     * ours can show in M Track. LOCK_STORM locks within LOCK_STORM_MS: step aside (BMW's view, steady) for 30 s, then try again; a try that
      * is locked twice at once steps aside for twice as long (up to 4 min). A drive mode change tries at once.
      */
     _lockSeen() {
@@ -1646,8 +1616,6 @@ class HudApp {
     eventLines() {
         if (!this.events) this.events = this._eventsLoad();
         const dme = this.dmeDiag ? ['Engine unit: ' + this.dmeDiag] : [];
-        if (this.probe) dme.unshift('Map test: now ' + this.probeNow + ' for ' + Math.round((Date.now() - this.probeSince) / 1000) + ' s; seen: '
-            + (Object.keys(this.probeCount).map((k) => k + ' x' + this.probeCount[k]).join(', ') || 'nothing') + '; panel locked x' + ((this.panelLocks || 0) - this.probeLocks0));
         if (!this.events.length) return dme;
         return dme.concat(['Cluster events (' + (this.eventCount || 0) + ' since start), newest first:']).concat(this.events.slice(0, EVENTS_SHOWN));
     }
