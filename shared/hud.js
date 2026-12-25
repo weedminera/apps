@@ -394,6 +394,7 @@ const ETHANOL_STALE_MS = 30000;    // {{ethanol}} reads -- once the engine unit 
  */
 const KNOCK_CYL = ['4A49', '4A4A', '4A4C', '4A4D', '4A4E', '4A4F'].map((did) => ({ did, bytes: 2, at: 0, signed: true, factor: 0.1, offset: 0, min: -20, max: 20, timeoutMs: 800 }));
 const KNOCK_MEAN = { did: '554C', bytes: 1, at: 0, signed: true, factor: 0.375, offset: 0, min: -30, max: 30, timeoutMs: 800 };
+const MODE_SETTLE_MS = 1500;     // a drive mode must hold this long before the layout changes with it
 const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000;
 const FUEL_OBD = { obd: '2F', bytes: 1, at: 0, factor: 100 / 255, offset: 0, min: 0, max: 100, timeoutMs: 1000 };
 const FUEL_EVERY_MS = 10000, FUEL_RETRY_MS = 300000, FUEL_STALE_MS = 60000;
@@ -1076,6 +1077,7 @@ class HudApp {
             const wantFuel = this.needsFuel && now - fuelAsk >= (fuelMiss >= 3 ? FUEL_RETRY_MS : FUEL_EVERY_MS);
             const wantEth = !!eth && this.needsEthanol && eth.due(now);
             const rpmNow = this.car.data().rpm;
+            if (this.needsKnock && !(isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM)) this.knockWhy = 'ENGINE OFF';
             const wantKnock = this.needsKnock && isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM && now - knockAsk >= (knockMiss >= 3 ? FUEL_RETRY_MS : KNOCK_EVERY_MS);
             if (busy || this.car.data().demo || (!wantBoost && !wantIntake && !wantHv && !wantFuel && !wantEth && !wantKnock)) return;
             busy = true;
@@ -1113,8 +1115,14 @@ class HudApp {
                         // the worst cylinder: the most retard, as MHD shows it (0 none, negative = timing pulled)
                         const worst = Math.min.apply(null, got);
                         if (knockMiss >= 3 || !isNum(this.knock)) this.log.info('knock: per cylinder retard from the engine unit (4A49..4A4F)');
-                        this.knock = worst; this.knockCylN = cyl.indexOf(worst) + 1; this.knockAt = Date.now(); knockMiss = 0;
-                    } else if (++knockMiss === 3) {
+                        this.knock = worst; this.knockCylN = cyl.indexOf(worst) + 1; this.knockAt = Date.now(); knockMiss = 0; this.knockWhy = '';
+                    } else {
+                        // why cylinder 1 gave nothing, short enough for a few characters under the readout ({{knockWhy}})
+                        const r = rd.raws[rd.key(KNOCK_CYL[0])] || {};
+                        this.knockWhy = /^NRC/.test(r.why || '') ? r.why.slice(0, 6) : r.why === 'out of range' && isNum(r.value) ? 'RNG ' + r.value.toFixed(1)
+                            : r.why === 'no reply' ? 'NO REPLY' : r.why === 'reply too short' ? 'SHORT' : 'ERR';
+                    }
+                    if (!got.length && ++knockMiss === 3) {
                         this.log.info('knock: no per cylinder values from the engine unit (' + ((rd.raws[rd.key(KNOCK_CYL[0])] || {}).why || '?') + '); asked again every 5 min');
                     }
                     if (now - knockLog >= KNOCK_LOG_MS) {
@@ -1147,6 +1155,7 @@ class HudApp {
         clearInterval(this.statusTimer);
         clearInterval(this.dmeTimer);
         clearInterval(this.claimTimer);
+        clearTimeout(this.modeTimer);
         clearTimeout(this.statusAskT);
         clearTimeout(this.diagTimer); this.diagTimer = null;
         this.vstate.stop();
@@ -1414,7 +1423,14 @@ class HudApp {
         if (m === this.driveMode && variant === this.driveVariant && phev === this.drivePhev) return;
         this.log.info('drive mode ' + MODE_NAME[m] + (variant ? ' ' + variant : '') + (phev ? ' (' + phev + ')' : '') + ' (' + raw + ')');
         this.driveMode = m; this.driveVariant = variant; this.drivePhev = phev;
-        if (this._layoutName() !== this.activeName) this._rebuild(); else this._status();
+        // another layout only once the mode has held for MODE_SETTLE_MS: a car that flips between two modes (an M car's
+        // M Mode Track, Dec 25 2026: the theme and BMW's cluster took turns about every 0.6 s) keeps the theme it has
+        clearTimeout(this.modeTimer);
+        if (this._layoutName() === this.activeName) { this._status(); return; }
+        this.modeTimer = setTimeout(() => this._guard('drive mode settle', () => {
+            if (this._layoutName() !== this.activeName) this._rebuild(); else this._status();
+        }), MODE_SETTLE_MS);
+        this._status();
     }
 
     _diag(name, v, drop) {
@@ -1838,6 +1854,14 @@ class HudApp {
                 return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) + '\u00b0' : '--';
             }
         }
+        // a sensor's highest (knock: most retard) this drive outside a slot, e.g. {{peak:intake}}
+        if (tok.indexOf('peak:') === 0) {
+            const id = tok.slice(5), v = this.peaks[id];
+            if (id === 'knock') return isNum(v) ? v.toFixed(1) : '--';
+            if (id === 'boost') return usP ? fix(isNum(v) ? v * 14.5038 : v, 1) : fix(v, 2);
+            return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) : '--';
+        }
+        if (tok === 'knockWhy') return isNum(this._raw('knock')) ? '' : this.knockWhy || 'WAIT';
         if (tok.indexOf('tyreP:') === 0) { const v = this._tyre('p', tok.slice(6)); return isNum(v) ? (usP ? fix(v * 14.5038, 0) : fix(v, 1)) : '--'; }
         if (tok.indexOf('tyreT:') === 0) { const v = this._tyre('t', tok.slice(6)); return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) : '--'; }
         switch (tok) {
