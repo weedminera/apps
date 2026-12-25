@@ -413,7 +413,7 @@ const LPFP_LOG_MS = 10000;
 const LPFP_EVERY_MS = 1000, LPFP_STALE_MS = 4000;
 const EVENTS_KEPT = 40, EVENTS_SHOWN = 10;   // cluster events kept (file) and shown on the Settings tab
 const LOW_PEAKS = ['knock', 'lpfp'];   // peaks kept as the lowest this drive (most retard, the pressure's dip)
-const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000, KNOCK_RETRY_MS = 10000;
+const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000, KNOCK_RETRY_MS = 10000, KNOCK_CYL_RPM = 1500;
 /*
  * Each cylinder's knock retard ({{cylMin:1}}..{{cylMin:6}}: the worst this drive, MHD's "Cyl1..6 Timing Cor").
  * The DME gives no identifier for it, so it is worked out from one request of seven identifiers (one moment):
@@ -422,6 +422,8 @@ const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LO
  * (MHD's sign) a_i - mean(a) - R. At idle all six angles are equal and R is 0, so all six read 0.0 like MHD.
  * Unverified against MHD under load: the log line "knock:" gives the angles, R and the six corrections.
  */
+// the flicker test's box (_mapProbe): green with a white diagonal stripe, plainly not BMW's map
+const PROBE_FS = 'precision mediump float;\nvarying vec2 v_uv;\nvoid main() {\n    float d = abs(v_uv.x - v_uv.y);\n    gl_FragColor = d < 0.06 ? vec4(1.0) : vec4(0.0, 0.45, 0.15, 1.0);\n}\n';
 const KNOCK_DIDS = KNOCK_CYL.map((c) => parseInt(c.did, 16)).concat([0x554C]);
 const FUEL_OBD = { obd: '2F', bytes: 1, at: 0, factor: 100 / 255, offset: 0, min: 0, max: 100, timeoutMs: 1000 };
 const FUEL_EVERY_MS = 10000, FUEL_RETRY_MS = 300000, FUEL_STALE_MS = 60000;
@@ -652,6 +654,7 @@ class HudApp {
             if (['hudLayout', 'inComfort', 'inSport', 'inEco', 'inHybrid', 'inElectric', 'byMode'].indexOf(key) >= 0 && this.screen.yielded) this.screen.release();
             if (PLACE_KEYS.indexOf(key) >= 0) this._guard('place', () => this._place());
             else if (LIVE_KEYS.indexOf(key) >= 0) this.widgets.forEach((x) => { x.last = null; });
+            else if (key === 'mapProbe') this._guard('map probe', () => this._mapProbe());
             else if (key === 'autoStart') { /* read by main.js at the next start only */ }
             else if (key !== 'demo') this._rebuild(); else this._status();
         });
@@ -1021,6 +1024,7 @@ class HudApp {
         this.log.info('connecting to cluster-render at ' + this.socketPath);
         this.started = true;
         this.clients.forEach((c) => c.connect());
+        this._guard('map probe', () => this._mapProbe());
         this.tickTimer = setInterval(() => this._guard('tick', () => this._tick()), TICK_MS);
         // Auto theme: check for sunrise / sunset once a minute; the status line too
         this.themeTimer = setInterval(() => this._guard('theme check', () => {
@@ -1149,7 +1153,9 @@ class HudApp {
                     if (snap) {
                         if (knockMiss >= 3 || !isNum(this.knock)) this.log.info('knock: retard per cylinder from the engine unit (4A49..4A4F with 554C, one request)');
                         this.knock = snap.mean; this.knockAt = Date.now(); knockMiss = 0; this.knockWhy = '';
-                        if (snap.cyl) {
+                        // one by one the six angles are read at different moments (idle timing moves several degrees a
+                        // second): only a one-moment sample counts; and only off idle, where idle smoothing trims cylinders
+                        if (snap.cyl && !snap.one && rpmNow >= KNOCK_CYL_RPM) {
                             this.cylCor = snap.cyl; this.cylAt = this.knockAt;
                             snap.cyl.forEach((v, i) => { if (!(this.cylMin[i] <= v)) this.cylMin[i] = Math.min(0, v); });
                         }
@@ -1180,6 +1186,8 @@ class HudApp {
                         const raw = (c) => { const r = rd.raws[rd.key(c)] || {}; return isNum(r.value) ? r.value.toFixed(3) + (r.ok ? '' : '?') : r.why || '?'; };
                         this.log.info('lpfp: ' + LPFP.map((c) => c.did + ' ' + raw(c)).join(', ') + ' bar abs, baro ' + baro.toFixed(1) + ' kPa' + (isNum(rpmNow) ? ', rpm ' + Math.round(rpmNow) : ''));
                     }
+                    { const raw = (c) => { const r = rd.raws[rd.key(c)] || {}; return isNum(r.value) ? (r.value).toFixed(2) + (r.ok ? '' : '?') : r.why || '-'; };
+                      this.dmeDiag = 'LPFP ' + LPFP.map((c) => c.did + ' ' + raw(c)).join(', ') + ' (abs), baro ' + baro.toFixed(1) + ' kPa; timing ' + (this.knockMode || 'not asked yet') + (this.knockWhy ? ', ' + this.knockWhy : ''); }
                     if (isNum(v)) {
                         if (lpfpMiss >= 3 || !isNum(this.lpfp)) this.log.info('low pressure fuel pump: ' + v.toFixed(2) + ' bar from the engine unit (' + require('./kit/dids').DidReader.label(LPFP[rd.pick.lpfp || 0]) + ')');
                         this.lpfp = v; this.lpfpAt = Date.now(); lpfpMiss = 0; this.lpfpWhy = '';
@@ -1218,7 +1226,11 @@ class HudApp {
         const okAng = (a) => a.every((v) => v >= -40 && v <= 70);
         if (this.knockMulti !== false && rd.diag && typeof rd.diag.readMany === 'function') {
             let u = null;
-            try { u = await rd.diag.readMany(rd.ecu, KNOCK_DIDS, 800); } catch (e) { u = null; }
+            try { u = await rd.diag.readMany(rd.ecu, KNOCK_DIDS, 1000); } catch (e) { u = null; }
+            if (!u || !u.length) {
+                this.knockMultiMiss = (this.knockMultiMiss || 0) + 1;
+                if (this.knockMultiMiss >= 2) { this.knockMulti = false; this.knockMode = 'one-moment read: no reply'; this.log.info('knock: no reply to the seven-identifier request; asked one by one'); }
+            } else this.knockMultiMiss = 0;
             if (u && u.length) {
                 const lens = {}; KNOCK_DIDS.forEach((d) => { lens[d] = d === 0x554C ? 1 : 2; });
                 const parts = u[0] === 0x62 ? require('./kit/sgbd').split(u, lens) : null;
@@ -1226,9 +1238,11 @@ class HudApp {
                     let R = parts[0x554C][3]; if (R >= 128) R -= 256; R *= 0.375;
                     const ang = KNOCK_CYL.map((c) => s16(parts[parseInt(c.did, 16)], 3) / 10);
                     rd.raws[rd.key(KNOCK_MEAN)] = { t: Date.now(), ok: true, value: R, bytes: '', why: '' };
+                    this.knockMode = 'one-moment read ok';
                     return done(R, okAng(ang) ? ang : null, '');
                 }
                 this.knockMulti = false;
+                this.knockMode = 'one-moment read refused (' + u.slice(0, 4).map((x) => x.toString(16)).join(' ') + ')';
                 this.log.info('knock: the engine unit takes no seven-identifier request (' + u.slice(0, 4).map((x) => x.toString(16)).join(' ') + '); asked one by one');
             }
         }
@@ -1239,7 +1253,33 @@ class HudApp {
         return done(R, okAng(ang) ? ang : null, 'one by one');
     }
 
+    /**
+     * Flicker test (setting mapProbe): a plain box on cluster-render's "map" target, on a connection of its own, and
+     * its target events in the Settings tab's list as "M ...". In M Track the display locks the panel's slot about
+     * every 1.3 s ("slot locked"); if the map's slot stays shown meanwhile, the theme can move there.
+     */
+    _mapProbe() {
+        const on = this.setting('mapProbe') === true && this.target === 'panel' && this.started;
+        if (on && !this.probe) {
+            const c = new ClusterRender(this.ctx.spec.id + '_probe', this.socketPath);
+            c.on('target', (name, state, holder, reason) => {
+                if (name !== 'map') return;
+                this._event('M ' + state + (holder ? ' ' + holder : '') + (reason && reason !== state ? ': ' + reason : ''));
+                this.log.info('map probe: target map ' + state + (holder ? ' (holder ' + holder + ')' : '') + (reason ? ': ' + reason : ''));
+            });
+            c.on('refused', (op, ref, reason) => this._event('M refused ' + op + ': ' + reason));
+            c.effect({ target: 'map', klass: 'content', z: 0, x: 344, y: 40, w: 400, h: 400, fs: PROBE_FS });
+            c.connect();
+            this.probe = c;
+            this._event('M probe on');
+        } else if (!on && this.probe) {
+            this.probe.close(); this.probe = null;
+            this._event('M probe off');
+        }
+    }
+
     stop() {
+        if (this.probe) { this.probe.close(); this.probe = null; }
         clearInterval(this.tickTimer);
         clearInterval(this.themeTimer);
         clearInterval(this.statusTimer);
@@ -1569,8 +1609,9 @@ class HudApp {
     /** The Settings tab's lines: "Cluster events (N since start)" and the newest first. */
     eventLines() {
         if (!this.events) this.events = this._eventsLoad();
-        if (!this.events.length) return [];
-        return ['Cluster events (' + (this.eventCount || 0) + ' since start), newest first:'].concat(this.events.slice(0, EVENTS_SHOWN));
+        const dme = this.dmeDiag ? ['Engine unit: ' + this.dmeDiag] : [];
+        if (!this.events.length) return dme;
+        return dme.concat(['Cluster events (' + (this.eventCount || 0) + ' since start), newest first:']).concat(this.events.slice(0, EVENTS_SHOWN));
     }
 
     /**
@@ -1983,7 +2024,7 @@ class HudApp {
             return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) : '--';
         }
         if (tok === 'lpfpWhy') return isNum(this._raw('lpfp')) ? '' : this.lpfpWhy || 'WAIT';
-        if (tok.indexOf('cylMin:') === 0) { const i = +tok.slice(7) - 1, v = this.cylMin.length || !this.car.data().demo ? this.cylMin[i] : [0, -1.5, 0, -0.8, 0, -3.0][i]; return isNum(v) ? (v === 0 ? '0.0' : v.toFixed(1)) : '--'; }
+        if (tok.indexOf('cylMin:') === 0) { const i = +tok.slice(7) - 1, v = this.cylMin.length || !this.car.data().demo ? this.cylMin[i] : [0, -1.5, 0, -0.8, 0, -3.0][i]; return isNum(v) ? (v > -0.5 ? '0' : String(Math.round(v))) : '--'; }
         if (tok === 'knockNow') { const v = this._raw('knock'); return isNum(v) ? v.toFixed(1) + '\u00b0' : this.knockWhy || 'WAIT'; }
         if (tok === 'knockWhy') return isNum(this._raw('knock')) ? '' : this.knockWhy || 'WAIT';
         if (tok.indexOf('tyreP:') === 0) { const v = this._tyre('p', tok.slice(6)); return isNum(v) ? (usP ? fix(v * 14.5038, 0) : fix(v, 1)) : '--'; }
