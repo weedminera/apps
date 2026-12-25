@@ -405,15 +405,16 @@ const ETHANOL_STALE_MS = 30000;    // {{ethanol}} reads -- once the engine unit 
  */
 const KNOCK_CYL = ['4A49', '4A4A', '4A4C', '4A4D', '4A4E', '4A4F'].map((did) => ({ did, bytes: 2, at: 0, signed: true, factor: 0.1, offset: 0, min: -20, max: 20, timeoutMs: 800 }));
 const KNOCK_MEAN = { did: '554C', bytes: 1, at: 0, signed: true, factor: 0.375, offset: 0, min: -30, max: 30, timeoutMs: 800 };
+// car test Dec 25 2026 (DME 5C64): 58F3 answers (7.17 abs where MHD shows 6.2 gauge at 0.905 bar outside), 5463 is NRC 31
 const LPFP = [
-    { did: '5463', bytes: 2, at: 0, signed: true, factor: 0.001, offset: 0, min: 0.3, max: 20, timeoutMs: 800 },   // hPa -> bar
     { did: '58F3', bytes: 2, at: 0, factor: 0.001, offset: 0, min: 0.3, max: 20, timeoutMs: 800 },                 // 0.1 kPa -> bar
 ];
+const DME_RETRY_MS = 2000;   // knock / LPFP after three misses in a row: asked this often, not every read
 const LPFP_LOG_MS = 10000;
-const LPFP_EVERY_MS = 1000, LPFP_STALE_MS = 4000;
+const LPFP_EVERY_MS = 1000, LPFP_STALE_MS = 6000;
 const EVENTS_KEPT = 40, EVENTS_SHOWN = 10;   // cluster events kept (file) and shown on the Settings tab
 const LOW_PEAKS = ['knock', 'lpfp'];   // peaks kept as the lowest this drive (most retard, the pressure's dip)
-const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000, KNOCK_RETRY_MS = 10000, KNOCK_CYL_RPM = 1500;
+const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 5000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000, KNOCK_RETRY_MS = 10000, KNOCK_CYL_RPM = 1500;
 /*
  * Each cylinder's knock retard ({{cylMin:1}}..{{cylMin:6}}: the worst this drive, MHD's "Cyl1..6 Timing Cor").
  * The DME gives no identifier for it, so it is worked out from one request of seven identifiers (one moment):
@@ -1118,8 +1119,8 @@ class HudApp {
             const wantEth = !!eth && this.needsEthanol && eth.due(now);
             const rpmNow = this.car.data().rpm;
             if (this.needsKnock && !(isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM)) this.knockWhy = 'ENGINE OFF';
-            const wantLpfp = this.needsLpfp && now - lpfpAsk >= (lpfpMiss >= 3 ? FUEL_RETRY_MS : LPFP_EVERY_MS);
-            const wantKnock = this.needsKnock && isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM && now - knockAsk >= (knockMiss >= 3 ? KNOCK_RETRY_MS : KNOCK_EVERY_MS);
+            const wantLpfp = this.needsLpfp && now - lpfpAsk >= (lpfpMiss >= 3 ? DME_RETRY_MS : LPFP_EVERY_MS);
+            const wantKnock = this.needsKnock && isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM && now - knockAsk >= (knockMiss >= 3 ? DME_RETRY_MS : KNOCK_EVERY_MS);
             if (busy || this.car.data().demo || (!wantBoost && !wantIntake && !wantHv && !wantFuel && !wantEth && !wantKnock && !wantLpfp)) return;
             busy = true;
             (async () => {
@@ -1168,7 +1169,7 @@ class HudApp {
                         const r = rd.raws[rd.key(KNOCK_MEAN)] || {};
                         this.knockWhy = /^NRC/.test(r.why || '') ? r.why.slice(0, 6) : r.why === 'out of range' && isNum(r.value) ? 'RNG ' + r.value.toFixed(1)
                             : r.why === 'no reply' ? 'NO REPLY' : r.why === 'reply too short' ? 'SHORT' : 'ERR';
-                        if (++knockMiss === 3) this.log.info('knock: no value from the engine unit (' + (r.why || '?') + '); asked again every 10 s');
+                        if (++knockMiss === 3) this.log.info('knock: no value from the engine unit (' + (r.why || '?') + '); asked again every 2 s');
                     }
                 }
                 if ((wantLpfp || wantBoost) && now - baroAt > 60000 && Array.isArray(dme.baro)) {
@@ -1187,7 +1188,7 @@ class HudApp {
                         this.log.info('lpfp: ' + LPFP.map((c) => c.did + ' ' + raw(c)).join(', ') + ' bar abs, baro ' + baro.toFixed(1) + ' kPa' + (isNum(rpmNow) ? ', rpm ' + Math.round(rpmNow) : ''));
                     }
                     { const raw = (c) => { const r = rd.raws[rd.key(c)] || {}; return isNum(r.value) ? (r.value).toFixed(2) + (r.ok ? '' : '?') : r.why || '-'; };
-                      this.dmeDiag = 'LPFP ' + LPFP.map((c) => c.did + ' ' + raw(c)).join(', ') + ' (abs), baro ' + baro.toFixed(1) + ' kPa; timing ' + (this.knockMode || 'not asked yet') + (this.knockWhy ? ', ' + this.knockWhy : ''); }
+                      this.dmeDiag = 'LPFP ' + LPFP.map((c) => c.did + ' ' + raw(c)).join(', ') + ' (abs), baro ' + baro.toFixed(1) + ' kPa; timing ' + (this.knockMode || 'not asked yet') + (this.knockWhy ? ', ' + this.knockWhy + ' (' + ((rd.raws[rd.key(KNOCK_MEAN)] || {}).why || '?') + ')' : ''); }
                     if (isNum(v)) {
                         if (lpfpMiss >= 3 || !isNum(this.lpfp)) this.log.info('low pressure fuel pump: ' + v.toFixed(2) + ' bar from the engine unit (' + require('./kit/dids').DidReader.label(LPFP[rd.pick.lpfp || 0]) + ')');
                         this.lpfp = v; this.lpfpAt = Date.now(); lpfpMiss = 0; this.lpfpWhy = '';
@@ -1195,7 +1196,7 @@ class HudApp {
                         const r = rd.raws[rd.key(LPFP[0])] || {};
                         this.lpfpWhy = /^NRC/.test(r.why || '') ? r.why.slice(0, 6) : r.why === 'out of range' && isNum(r.value) ? 'RNG ' + r.value.toFixed(1)
                             : r.why === 'no reply' ? 'NO REPLY' : 'ERR';
-                        if (++lpfpMiss === 3) this.log.info('low pressure fuel pump: no value from the engine unit (' + (r.why || '?') + '); asked again every 5 min');
+                        if (++lpfpMiss === 3) this.log.info('low pressure fuel pump: no value from the engine unit (' + (r.why || '?') + '); asked again every 2 s');
                     }
                 }
                 if (wantIntake) {

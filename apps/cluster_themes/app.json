@@ -2,7 +2,7 @@
   "id": "cluster_themes",
   "title": "Cluster Themes",
   "description": "Redraws the instrument cluster: GT3 race dash, M-style, M view, Vector (with a music panel), Sport, Minimal, Track, Drag, Rally, Retro 80s, Cruise, Dyno (BMW-coloured readout tiles) or Ribbon (with holiday editions), with shift lights, boost, temps, tyres, a G-meter and a 0-60 timer",
-  "version": "0.19.21",
+  "version": "0.19.22",
   "vendor": "custom",
   "loggingId": "OAC1",
   "autostart": true,
@@ -1429,6 +1429,16 @@
         }
       ],
       "baro": [
+        {
+          "did": "4201",
+          "bytes": 2,
+          "at": 0,
+          "factor": 0.00390625,
+          "offset": 0,
+          "min": 50,
+          "max": 115,
+          "note": "IPUMG Umgebungsdruck from the DME8FF_R SGBD (u16 x 0.0390625 hPa), kPa; the OBD ones below gave nothing on DME 5C64 (Dec 25 2026: baro stayed 101.3 at 90.5 real)"
+        },
         {
           "did": "F433",
           "bytes": 1,
