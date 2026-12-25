@@ -395,17 +395,23 @@ const ETHANOL_STALE_MS = 30000;    // {{ethanol}} reads -- once the engine unit 
  * likely). {{knock}} now shows the mean (554C), as MHD's sign: 0 none, negative = pulled back. Still unverified
  * against MHD; the log line "knock:" lists the mean and all six every 5 s.
  *
- * The low pressure fuel pump's pressure ({{lpfp}}, bar gauge): OBD PID 0A fuel pressure (3 kPa a bit), as UDS F40A
- * and as service 01 (candidates from cauliflowermossgrape's car_vitals, MIT). Unverified on this car.
+ * The low pressure fuel pump's pressure ({{lpfp}}, bar): the engine unit's low pressure sensor, BMW's own identifiers
+ * from the DME8FF_R SGBD (S58 / B58 MG1): 5463 KNDS_SENS_ROH_KS_DRUCK (s16, hPa) and 58F3 ROH_NIEDERDRUCK_UNFILT (u16 x
+ * 0.1 kPa). Car test Dec 25 2026: OBD PID 0A (F40A) is refused with NRC 31 on DME 5C64. Whether they are absolute or
+ * gauge is not known yet (MHD showed 6.16 bar at idle): the log line "lpfp:" gives both, to compare.
+ *
+ * The same SGBD names 4A49..4A4F "Zuendwinkel Zylinder 1..6": each cylinder's ignition angle, not knock retard. Per
+ * cylinder knock retard is no identifier there; MHD reads it from RAM (a user channel, unit "*").
  */
 const KNOCK_CYL = ['4A49', '4A4A', '4A4C', '4A4D', '4A4E', '4A4F'].map((did) => ({ did, bytes: 2, at: 0, signed: true, factor: 0.1, offset: 0, min: -20, max: 20, timeoutMs: 800 }));
 const KNOCK_MEAN = { did: '554C', bytes: 1, at: 0, signed: true, factor: 0.375, offset: 0, min: -30, max: 30, timeoutMs: 800 };
 const LPFP = [
-    { did: 'F40A', bytes: 1, at: 0, factor: 0.03, offset: 0, min: 0.5, max: 8, timeoutMs: 800 },
-    { obd: '0A', bytes: 1, at: 0, factor: 0.03, offset: 0, min: 0.5, max: 8, timeoutMs: 800 },
+    { did: '5463', bytes: 2, at: 0, signed: true, factor: 0.001, offset: 0, min: 0.3, max: 20, timeoutMs: 800 },   // hPa -> bar
+    { did: '58F3', bytes: 2, at: 0, factor: 0.001, offset: 0, min: 0.3, max: 20, timeoutMs: 800 },                 // 0.1 kPa -> bar
 ];
+const LPFP_LOG_MS = 10000;
 const LPFP_EVERY_MS = 1000, LPFP_STALE_MS = 4000;
-const EVENTS_KEPT = 40, EVENTS_SHOWN = 8;   // cluster events kept (file) and shown on the Settings tab
+const EVENTS_KEPT = 40, EVENTS_SHOWN = 10;   // cluster events kept (file) and shown on the Settings tab
 const LOW_PEAKS = ['knock', 'lpfp'];   // peaks kept as the lowest this drive (most retard, the pressure's dip)
 const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000;
 const FUEL_OBD = { obd: '2F', bytes: 1, at: 0, factor: 100 / 255, offset: 0, min: 0, max: 100, timeoutMs: 1000 };
@@ -932,7 +938,7 @@ class HudApp {
             // the cluster's own events for the Settings tab: a layer leaving or reaching "shown" (each connection's
             // first layer only, the rest follow it)
             if (!same && (state === 'shown' || (old && old.state === 'shown')) && ref === (this._layerRefs().find((r) => r.ci === ci) || {}).ref) {
-                this._event('L' + tag + ' ' + state + (reason ? ': ' + reason : ''));
+                if (!tag) this._event('L ' + state + (reason ? ': ' + reason : ''));
             }
             const name = () => { const w = this._widgetOf(ci, ref); return 'layer ' + ref + tag + (w ? ' (' + w + ')' : ''); };
             if (state === 'error' || (state === 'waiting' && !same)) this.log.warn(name() + ' ' + state + (reason ? ': ' + reason : ''));
@@ -955,7 +961,7 @@ class HudApp {
         c.on('target', (name, state, holder, reason) => {
             if (name !== this.target) return;
             this.targetState = { state, holder, reason };
-            this._event('T' + tag + ' ' + state + (holder ? ' ' + holder : '') + (reason && reason !== state ? ': ' + reason : ''));
+            if (!tag) this._event('T ' + state + (holder ? ' ' + holder : '') + (reason && reason !== state ? ': ' + reason : ''));
             this.log.info('target ' + name + tag + ' ' + state + (holder ? ' (holder ' + holder + ')' : '') + (reason ? ': ' + reason : ''));
             this._statusSoon();
         });
@@ -1075,7 +1081,7 @@ class HudApp {
         const dme = this.config.dme;
         const hasBoost = !!(dme && Array.isArray(dme.boost) && dme.boost.length);
         const hasIntake = !!(dme && Array.isArray(dme.intake) && dme.intake.length);
-        let rd = null, eth = null, base = null, busy = false, baro = 101.3, baroAt = 0, intakeAsk = 0, knockAsk = 0, knockLog = 0, knockMiss = 0, lpfpAsk = 0, lpfpMiss = 0, hvAsk = 0, hvMiss = 0, fuelAsk = 0, fuelMiss = 0;
+        let rd = null, eth = null, base = null, busy = false, baro = 101.3, baroAt = 0, intakeAsk = 0, knockAsk = 0, knockLog = 0, knockMiss = 0, lpfpAsk = 0, lpfpMiss = 0, lpfpLog = 0, hvAsk = 0, hvMiss = 0, fuelAsk = 0, fuelMiss = 0;
         try {
             // the kit's read-only link: anything but a read (22 / OBD 01) is refused before it leaves the head unit.
             // silentAfter Infinity: never skip a unit that stopped answering; the retry timers below pace that.
@@ -1150,6 +1156,12 @@ class HudApp {
                 if (wantLpfp) {
                     lpfpAsk = now;
                     const v = await rd.value('lpfp', LPFP);
+                    if (now - lpfpLog >= LPFP_LOG_MS) {
+                        lpfpLog = now;
+                        for (const c of LPFP) if (rd.raws[rd.key(c)] === undefined || c !== LPFP[rd.pick.lpfp || 0]) await rd.read(c);
+                        const raw = (c) => { const r = rd.raws[rd.key(c)] || {}; return isNum(r.value) ? r.value.toFixed(3) + (r.ok ? '' : '?') : r.why || '?'; };
+                        this.log.info('lpfp: ' + LPFP.map((c) => c.did + ' ' + raw(c)).join(', ') + ' bar' + (isNum(rpmNow) ? ', rpm ' + Math.round(rpmNow) : ''));
+                    }
                     if (isNum(v)) {
                         if (lpfpMiss >= 3 || !isNum(this.lpfp)) this.log.info('low pressure fuel pump: ' + v.toFixed(2) + ' bar from the engine unit (' + require('./kit/dids').DidReader.label(LPFP[rd.pick.lpfp || 0]) + ')');
                         this.lpfp = v; this.lpfpAt = Date.now(); lpfpMiss = 0; this.lpfpWhy = '';
