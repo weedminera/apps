@@ -413,7 +413,16 @@ const LPFP_LOG_MS = 10000;
 const LPFP_EVERY_MS = 1000, LPFP_STALE_MS = 4000;
 const EVENTS_KEPT = 40, EVENTS_SHOWN = 10;   // cluster events kept (file) and shown on the Settings tab
 const LOW_PEAKS = ['knock', 'lpfp'];   // peaks kept as the lowest this drive (most retard, the pressure's dip)
-const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000;
+const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000, KNOCK_RETRY_MS = 10000;
+/*
+ * Each cylinder's knock retard ({{cylMin:1}}..{{cylMin:6}}: the worst this drive, MHD's "Cyl1..6 Timing Cor").
+ * The DME gives no identifier for it, so it is worked out from one request of seven identifiers (one moment):
+ * the six ignition angles a_i (4A49..4A4F) and the mean knock retard R (554C). Knock control only pulls a
+ * cylinder back from the angle all six share, so cylinder i's retard is R + mean(a) - a_i, its correction
+ * (MHD's sign) a_i - mean(a) - R. At idle all six angles are equal and R is 0, so all six read 0.0 like MHD.
+ * Unverified against MHD under load: the log line "knock:" gives the angles, R and the six corrections.
+ */
+const KNOCK_DIDS = KNOCK_CYL.map((c) => parseInt(c.did, 16)).concat([0x554C]);
 const FUEL_OBD = { obd: '2F', bytes: 1, at: 0, factor: 100 / 255, offset: 0, min: 0, max: 100, timeoutMs: 1000 };
 const FUEL_EVERY_MS = 10000, FUEL_RETRY_MS = 300000, FUEL_STALE_MS = 60000;
 const HV_EVERY_MS = 5000, HV_RETRY_MS = 60000, HV_STALE_MS = 20000;
@@ -572,6 +581,7 @@ class HudApp {
         this.needsEthanol = false;       // a shown widget uses it
         this.ethSrc = null;              // ethanol.js EthanolSource: its .note says why there is no value ({{ethanolHead}})
         this.boostPeak = null;           // bar, the highest boost since the last 0-60 run started ({{boostPeak}})
+        this.cylMin = [];                // each cylinder's worst knock correction this drive (KNOCK_DIDS), MHD's sign
         this.peaks = {};                 // the highest oil / coolant / intake / boost since the app started (this drive): {{slotPeak:<slot>}}
         this.runs = new Runs(ctx.dataDir, this.log);   // the 0-60 timer (runs.js)
         this.runs.onStart = () => { this.boostPeak = null; };
@@ -1105,7 +1115,7 @@ class HudApp {
             const rpmNow = this.car.data().rpm;
             if (this.needsKnock && !(isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM)) this.knockWhy = 'ENGINE OFF';
             const wantLpfp = this.needsLpfp && now - lpfpAsk >= (lpfpMiss >= 3 ? FUEL_RETRY_MS : LPFP_EVERY_MS);
-            const wantKnock = this.needsKnock && isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM && now - knockAsk >= (knockMiss >= 3 ? FUEL_RETRY_MS : KNOCK_EVERY_MS);
+            const wantKnock = this.needsKnock && isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM && now - knockAsk >= (knockMiss >= 3 ? KNOCK_RETRY_MS : KNOCK_EVERY_MS);
             if (busy || this.car.data().demo || (!wantBoost && !wantIntake && !wantHv && !wantFuel && !wantEth && !wantKnock && !wantLpfp)) return;
             busy = true;
             (async () => {
@@ -1135,32 +1145,40 @@ class HudApp {
                 }
                 if (wantKnock) {
                     knockAsk = now;
-                    const m = await rd.read(KNOCK_MEAN);
-                    if (isNum(m)) {
-                        if (knockMiss >= 3 || !isNum(this.knock)) this.log.info('knock: mean retard from the engine unit (554C)');
-                        this.knock = m === 0 ? 0 : -m; this.knockAt = Date.now(); knockMiss = 0; this.knockWhy = '';
+                    const snap = await this._knockSnap(rd);
+                    if (snap) {
+                        if (knockMiss >= 3 || !isNum(this.knock)) this.log.info('knock: retard per cylinder from the engine unit (4A49..4A4F with 554C, one request)');
+                        this.knock = snap.mean; this.knockAt = Date.now(); knockMiss = 0; this.knockWhy = '';
+                        if (snap.cyl) {
+                            this.cylCor = snap.cyl; this.cylAt = this.knockAt;
+                            snap.cyl.forEach((v, i) => { if (!(this.cylMin[i] <= v)) this.cylMin[i] = Math.min(0, v); });
+                        }
+                        if (now - knockLog >= KNOCK_LOG_MS) {
+                            knockLog = now;
+                            this.log.info('knock: rpm ' + Math.round(rpmNow) + ', mean (554C) ' + snap.mean.toFixed(2) + ', angles ' + (snap.ang ? snap.ang.map((v) => v.toFixed(1)).join(' ') : snap.angWhy)
+                                + (snap.cyl ? ', corr ' + snap.cyl.map((v) => v.toFixed(1)).join(' ') + ', worst ' + this.cylMin.map((v) => v.toFixed(1)).join(' ') : '') + (snap.one ? ' (' + snap.one + ')' : ''));
+                        }
                     } else {
-                        // why it gave nothing, short enough for a few characters under the readout ({{knockWhy}})
                         const r = rd.raws[rd.key(KNOCK_MEAN)] || {};
                         this.knockWhy = /^NRC/.test(r.why || '') ? r.why.slice(0, 6) : r.why === 'out of range' && isNum(r.value) ? 'RNG ' + r.value.toFixed(1)
                             : r.why === 'no reply' ? 'NO REPLY' : r.why === 'reply too short' ? 'SHORT' : 'ERR';
-                        if (++knockMiss === 3) this.log.info('knock: no mean from the engine unit (' + (r.why || '?') + '); asked again every 5 min');
+                        if (++knockMiss === 3) this.log.info('knock: no value from the engine unit (' + (r.why || '?') + '); asked again every 10 s');
                     }
-                    if (now - knockLog >= KNOCK_LOG_MS) {
-                        knockLog = now;
-                        for (const c of KNOCK_CYL) await rd.read(c);
-                        const raw = (c) => { const r = rd.raws[rd.key(c)] || {}; return r.ok ? r.value.toFixed(1) : (isNum(r.value) ? r.value.toFixed(1) + '?' : r.why || '?'); };
-                        this.log.info('knock: rpm ' + Math.round(rpmNow) + ', mean (554C) ' + raw(KNOCK_MEAN) + ', cyl 1..6 (4A49..4A4F) ' + KNOCK_CYL.map(raw).join(' '));
-                    }
+                }
+                if ((wantLpfp || wantBoost) && now - baroAt > 60000 && Array.isArray(dme.baro)) {
+                    baroAt = now;
+                    const b = await rd.value('baro', dme.baro);
+                    if (isNum(b)) baro = b;
                 }
                 if (wantLpfp) {
                     lpfpAsk = now;
-                    const v = await rd.value('lpfp', LPFP);
+                    // 5463 / 58F3 are absolute (car test Dec 25 2026: 7.1 here, MHD 6.2 at 0.905 bar outside): minus baro
+                    const abs = await rd.value('lpfp', LPFP), v = isNum(abs) ? abs - baro / 100 : null;
                     if (now - lpfpLog >= LPFP_LOG_MS) {
                         lpfpLog = now;
                         for (const c of LPFP) if (rd.raws[rd.key(c)] === undefined || c !== LPFP[rd.pick.lpfp || 0]) await rd.read(c);
                         const raw = (c) => { const r = rd.raws[rd.key(c)] || {}; return isNum(r.value) ? r.value.toFixed(3) + (r.ok ? '' : '?') : r.why || '?'; };
-                        this.log.info('lpfp: ' + LPFP.map((c) => c.did + ' ' + raw(c)).join(', ') + ' bar' + (isNum(rpmNow) ? ', rpm ' + Math.round(rpmNow) : ''));
+                        this.log.info('lpfp: ' + LPFP.map((c) => c.did + ' ' + raw(c)).join(', ') + ' bar abs, baro ' + baro.toFixed(1) + ' kPa' + (isNum(rpmNow) ? ', rpm ' + Math.round(rpmNow) : ''));
                     }
                     if (isNum(v)) {
                         if (lpfpMiss >= 3 || !isNum(this.lpfp)) this.log.info('low pressure fuel pump: ' + v.toFixed(2) + ' bar from the engine unit (' + require('./kit/dids').DidReader.label(LPFP[rd.pick.lpfp || 0]) + ')');
@@ -1178,15 +1196,47 @@ class HudApp {
                     if (isNum(t)) { this.intakeDme = t; this.intakeDmeAt = Date.now(); }
                 }
                 if (!wantBoost) return;
-                if (now - baroAt > 60000 && Array.isArray(dme.baro)) {
-                    baroAt = now;
-                    const b = await rd.value('baro', dme.baro);
-                    if (isNum(b)) baro = b;
-                }
                 const m = await rd.value('boost', dme.boost);
                 if (isNum(m)) { this.boostDme = (m - baro) / 100; this.boostDmeAt = Date.now(); }
             })().catch((e) => this.log.info('engine unit boost: ' + (e && e.message || e))).then(() => { busy = false; });
         }), 400);
+    }
+
+    /**
+     * One sample of knock control (KNOCK_DIDS): { mean, ang, cyl, one } or null (why in rd.raws for 554C).
+     * Asks the seven identifiers in one request; a DME that refuses that is asked one by one (one: 'one by one').
+     */
+    async _knockSnap(rd) {
+        const s16 = (b, i) => { const v = (b[i] << 8) | b[i + 1]; return v >= 32768 ? v - 65536 : v; };
+        const done = (R, ang, one) => {
+            const mean = R === 0 ? 0 : -R, out = { mean, ang, one };
+            if (!ang) { out.angWhy = 'none'; return out; }
+            const avg = ang.reduce((a, v) => a + v, 0) / ang.length;
+            out.cyl = ang.map((a) => { const c = Math.round((a - avg - R) * 10) / 10; return c === 0 ? 0 : c; });
+            return out;
+        };
+        const okAng = (a) => a.every((v) => v >= -40 && v <= 70);
+        if (this.knockMulti !== false && rd.diag && typeof rd.diag.readMany === 'function') {
+            let u = null;
+            try { u = await rd.diag.readMany(rd.ecu, KNOCK_DIDS, 800); } catch (e) { u = null; }
+            if (u && u.length) {
+                const lens = {}; KNOCK_DIDS.forEach((d) => { lens[d] = d === 0x554C ? 1 : 2; });
+                const parts = u[0] === 0x62 ? require('./kit/sgbd').split(u, lens) : null;
+                if (parts && KNOCK_DIDS.every((d) => parts[d])) {
+                    let R = parts[0x554C][3]; if (R >= 128) R -= 256; R *= 0.375;
+                    const ang = KNOCK_CYL.map((c) => s16(parts[parseInt(c.did, 16)], 3) / 10);
+                    rd.raws[rd.key(KNOCK_MEAN)] = { t: Date.now(), ok: true, value: R, bytes: '', why: '' };
+                    return done(R, okAng(ang) ? ang : null, '');
+                }
+                this.knockMulti = false;
+                this.log.info('knock: the engine unit takes no seven-identifier request (' + u.slice(0, 4).map((x) => x.toString(16)).join(' ') + '); asked one by one');
+            }
+        }
+        const R = await rd.read(KNOCK_MEAN);
+        if (!isNum(R)) return null;
+        const ang = [];
+        for (const c of KNOCK_CYL) { const a = await rd.read(c); if (!isNum(a)) return done(R, null, 'one by one'); ang.push(a); }
+        return done(R, okAng(ang) ? ang : null, 'one by one');
     }
 
     stop() {
@@ -1933,6 +1983,8 @@ class HudApp {
             return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) : '--';
         }
         if (tok === 'lpfpWhy') return isNum(this._raw('lpfp')) ? '' : this.lpfpWhy || 'WAIT';
+        if (tok.indexOf('cylMin:') === 0) { const i = +tok.slice(7) - 1, v = this.cylMin.length || !this.car.data().demo ? this.cylMin[i] : [0, -1.5, 0, -0.8, 0, -3.0][i]; return isNum(v) ? (v === 0 ? '0.0' : v.toFixed(1)) : '--'; }
+        if (tok === 'knockNow') { const v = this._raw('knock'); return isNum(v) ? v.toFixed(1) + '\u00b0' : this.knockWhy || 'WAIT'; }
         if (tok === 'knockWhy') return isNum(this._raw('knock')) ? '' : this.knockWhy || 'WAIT';
         if (tok.indexOf('tyreP:') === 0) { const v = this._tyre('p', tok.slice(6)); return isNum(v) ? (usP ? fix(v * 14.5038, 0) : fix(v, 1)) : '--'; }
         if (tok.indexOf('tyreT:') === 0) { const v = this._tyre('t', tok.slice(6)); return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) : '--'; }

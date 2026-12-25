@@ -35,7 +35,6 @@ const LIST = [
     { id: 'rpm', name: 'Engine speed', cat: 'Engine', head: 'RPM', tok: 'rpm', unit: () => '' },
     { id: 'boost', name: 'Boost', cat: 'Engine', head: 'BOOST', tok: 'boost', unit: P },
     // knock control's ignition retard, the mean of all cylinders (hud.js KNOCK_MEAN), degrees, 0 or negative
-    { id: 'knock', name: 'Timing correction (knock), mean', cat: 'Engine', head: 'TIMING CORR', short: 'TIMING', tok: 'knock', unit: () => '', suffix: '°' },
     { id: 'torque', name: 'Engine torque', cat: 'Engine', head: 'TORQUE', tok: 'torque', unit: (us) => (us ? 'LB-FT' : 'NM') },
     { id: 'power', name: 'Power', cat: 'Engine', head: 'POWER', tok: 'power', unit: KW },
     { id: 'torquePct', name: 'Torque, % of max', cat: 'Engine', head: 'TORQUE', tok: 'torquePct', unit: () => '%' },
