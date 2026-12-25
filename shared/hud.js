@@ -382,8 +382,19 @@ const HV_SOC = { ecu: 0x07, did: 'DDBC', bytes: 2, at: 0, factor: 0.1, offset: 0
 // cauliflowermossgrape's Live Data lists it (apps/live_data/std.js, MIT). A % needs no tank size; the car's own fuel
 // signal is litres only. Whether BMW engine units answer it is not known yet (Nov 11 2026): without an answer the
 // gauge falls back to litres / the "tankLitres" setting.
-const PEAK_IDS = ['oil', 'coolant', 'intake', 'boost'];   // the sensors {{slotPeak}} keeps a maximum of
+const PEAK_IDS = ['oil', 'coolant', 'intake', 'boost', 'knock'];   // knock: the most retard (lowest) this drive   // the sensors {{slotPeak}} keeps a maximum of
 const ETHANOL_STALE_MS = 30000;    // {{ethanol}} reads -- once the engine unit has given none for this long
+/*
+ * Knock control's ignition retard per cylinder ({{knock}}, the "Timing corr" readout slot), read-only UDS 0x22 from the
+ * engine unit. The identifiers come from Paget96's notes (Paget96-Garage apps/p96_datalog/dme.js, measured on one S58
+ * with DME8FF_R): 4A49, 4A4A, 4A4C..4A4F are cylinders 1..6 (4A4B none), s16 x 0.1 degree; 554C is the mean of all
+ * cylinders, s8 x 0.375 degree. Engine off they read about -22 / -16, so they only count with the engine running.
+ * UNVERIFIED on this car: whether they match MHD's "Cyl1..6 Timing Cor" (the log line "knock:" lists every value, to
+ * set beside MHD's gauges).
+ */
+const KNOCK_CYL = ['4A49', '4A4A', '4A4C', '4A4D', '4A4E', '4A4F'].map((did) => ({ did, bytes: 2, at: 0, signed: true, factor: 0.1, offset: 0, min: -20, max: 20, timeoutMs: 800 }));
+const KNOCK_MEAN = { did: '554C', bytes: 1, at: 0, signed: true, factor: 0.375, offset: 0, min: -30, max: 30, timeoutMs: 800 };
+const KNOCK_EVERY_MS = 500, KNOCK_STALE_MS = 3000, KNOCK_MIN_RPM = 500, KNOCK_LOG_MS = 5000;
 const FUEL_OBD = { obd: '2F', bytes: 1, at: 0, factor: 100 / 255, offset: 0, min: 0, max: 100, timeoutMs: 1000 };
 const FUEL_EVERY_MS = 10000, FUEL_RETRY_MS = 300000, FUEL_STALE_MS = 60000;
 const HV_EVERY_MS = 5000, HV_RETRY_MS = 60000, HV_STALE_MS = 20000;
@@ -658,6 +669,7 @@ class HudApp {
         this.needsHv = /hvSoc/.test(j);
         this.needsFuel = /fuel/i.test(j);
         this.needsEthanol = /ethanol/.test(j);
+        this.needsKnock = /knock/.test(j);
     }
     /** A sensor's value now, as its slot shows it ('--' without one). */
     sensorValue(sn) { return sn ? this._token(sn.tok) : '--'; }
@@ -1042,7 +1054,7 @@ class HudApp {
         const dme = this.config.dme;
         const hasBoost = !!(dme && Array.isArray(dme.boost) && dme.boost.length);
         const hasIntake = !!(dme && Array.isArray(dme.intake) && dme.intake.length);
-        let rd = null, eth = null, base = null, busy = false, baro = 101.3, baroAt = 0, intakeAsk = 0, hvAsk = 0, hvMiss = 0, fuelAsk = 0, fuelMiss = 0;
+        let rd = null, eth = null, base = null, busy = false, baro = 101.3, baroAt = 0, intakeAsk = 0, knockAsk = 0, knockLog = 0, knockMiss = 0, hvAsk = 0, hvMiss = 0, fuelAsk = 0, fuelMiss = 0;
         try {
             // the kit's read-only link: anything but a read (22 / OBD 01) is refused before it leaves the head unit.
             // silentAfter Infinity: never skip a unit that stopped answering; the retry timers below pace that.
@@ -1063,7 +1075,9 @@ class HudApp {
             const wantHv = this.needsHv && now - hvAsk >= (hvMiss >= 3 ? HV_RETRY_MS : HV_EVERY_MS);
             const wantFuel = this.needsFuel && now - fuelAsk >= (fuelMiss >= 3 ? FUEL_RETRY_MS : FUEL_EVERY_MS);
             const wantEth = !!eth && this.needsEthanol && eth.due(now);
-            if (busy || this.car.data().demo || (!wantBoost && !wantIntake && !wantHv && !wantFuel && !wantEth)) return;
+            const rpmNow = this.car.data().rpm;
+            const wantKnock = this.needsKnock && isNum(rpmNow) && rpmNow >= KNOCK_MIN_RPM && now - knockAsk >= (knockMiss >= 3 ? FUEL_RETRY_MS : KNOCK_EVERY_MS);
+            if (busy || this.car.data().demo || (!wantBoost && !wantIntake && !wantHv && !wantFuel && !wantEth && !wantKnock)) return;
             busy = true;
             (async () => {
                 if (wantFuel) {
@@ -1089,6 +1103,26 @@ class HudApp {
                 if (wantEth) {
                     const v = await eth.poll(rd, now);
                     if (isNum(v)) { this.ethanol = v; this.ethanolAt = Date.now(); }
+                }
+                if (wantKnock) {
+                    knockAsk = now;
+                    const cyl = [];
+                    for (const c of KNOCK_CYL) cyl.push(await rd.read(c));
+                    const got = cyl.filter(isNum);
+                    if (got.length) {
+                        // the worst cylinder: the most retard, as MHD shows it (0 none, negative = timing pulled)
+                        const worst = Math.min.apply(null, got);
+                        if (knockMiss >= 3 || !isNum(this.knock)) this.log.info('knock: per cylinder retard from the engine unit (4A49..4A4F)');
+                        this.knock = worst; this.knockCylN = cyl.indexOf(worst) + 1; this.knockAt = Date.now(); knockMiss = 0;
+                    } else if (++knockMiss === 3) {
+                        this.log.info('knock: no per cylinder values from the engine unit (' + ((rd.raws[rd.key(KNOCK_CYL[0])] || {}).why || '?') + '); asked again every 5 min');
+                    }
+                    if (now - knockLog >= KNOCK_LOG_MS) {
+                        knockLog = now;
+                        await rd.read(KNOCK_MEAN);
+                        const raw = (c) => { const r = rd.raws[rd.key(c)] || {}; return r.ok ? r.value.toFixed(1) : (isNum(r.value) ? r.value.toFixed(1) + '?' : r.why || '?'); };
+                        this.log.info('knock: rpm ' + Math.round(rpmNow) + ', cyl 1..6 ' + KNOCK_CYL.map(raw).join(' ') + ', mean (554C) ' + raw(KNOCK_MEAN));
+                    }
                 }
                 if (wantIntake) {
                     intakeAsk = now;
@@ -1725,6 +1759,7 @@ class HudApp {
             if (isNum(this.intakeDme) && Date.now() - this.intakeDmeAt < 10000) return this.intakeDme;
             return this.car.data().demo ? 31 : null;
         }
+        if (name === 'knock') return isNum(this.knock) && Date.now() - this.knockAt < KNOCK_STALE_MS ? this.knock : this.car.data().demo ? -1.5 : null;
         if (name === 'ethanol') return isNum(this.ethanol) && Date.now() - this.ethanolAt < ETHANOL_STALE_MS ? this.ethanol : this.car.data().demo ? 45 : null;
         if (name === 'rpm' && isNum(this.rpmF)) return this.rpmF;
         if (name === 'hvSoc') return isNum(this.hvSoc) && Date.now() - this.hvSocAt < HV_STALE_MS ? this.hvSoc : this.car.data().demo ? 64 : null;
@@ -1799,6 +1834,7 @@ class HudApp {
                 if (!sn || PEAK_IDS.indexOf(sn.id) < 0) return '';
                 const v = this.peaks[sn.id];
                 if (sn.id === 'boost') return usP ? fix(isNum(v) ? v * 14.5038 : v, 1) : fix(v, 2);
+                if (sn.id === 'knock') return isNum(v) ? v.toFixed(1) + '\u00b0' : '--';
                 return isNum(v) ? String(Math.round(usT ? v * 9 / 5 + 32 : v)) + '\u00b0' : '--';
             }
         }
@@ -1824,6 +1860,7 @@ class HudApp {
             case 'u:speed2Lc': return us ? 'km/h' : 'mph';
             case 'u:speed2': return us ? 'KM/H' : 'MPH';
             case 'oil': case 'coolant': { const v = this._raw(tok); return fix(isNum(v) ? (usT ? v * 9 / 5 + 32 : v) : v, 0); }
+            case 'knock': { const v = this._raw('knock'); return fix(v, 1); }
             case 'boost': { const v = this._raw('boost'); return usP ? fix(isNum(v) ? v * 14.5038 : v, 1) : fix(v, 2); }
             case 'u:boost': return usP ? 'PSI' : 'BAR';
             case 'u:boostLc': return usP ? 'psi' : 'bar';
@@ -2665,7 +2702,7 @@ class HudApp {
         if (isNum(b) && (!isNum(this.boostPeak) || b > this.boostPeak)) this.boostPeak = b;
         PEAK_IDS.forEach((id) => {
             const v = id === 'boost' ? b : this._raw(id);
-            if (isNum(v) && (!isNum(this.peaks[id]) || v > this.peaks[id])) this.peaks[id] = v;
+            if (isNum(v) && (!isNum(this.peaks[id]) || (id === 'knock' ? v < this.peaks[id] : v > this.peaks[id]))) this.peaks[id] = v;
         });
         if (!this.client.ready) return;
         // shift light: blink the whole bar at 8 Hz once the rpm reaches the redline

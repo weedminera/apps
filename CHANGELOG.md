@@ -4,6 +4,7 @@ Newest first. Dates are when the build was pushed.
 
 ## Dec 24 2026
 
+- **Cluster Themes 0.19.15:** a new readout for any slot, **Timing corr** (Engine): knock control's ignition retard of the worst cylinder, in degrees (0 = none, negative = timing pulled), with this drive's most retard as MAX. Read from the engine unit with plain reads (22 4A49, 4A4A, 4A4C to 4A4F, cylinders 1 to 6), only with the engine running. The identifiers come from Paget96's notes on an S58. The log line "knock:" lists all six cylinders and the mean (554C) every 5 s, to check against MHD's Cyl1..6 Timing Cor. Not yet tested on a car.
 - **Cluster Themes 0.19.14:** Track: the opening over BMW's DSC OFF / 4WD starts lower (y 655 instead of 642), so BMW's rev-dial base line above the text stays covered. Not yet tested on a car.
 - **Cluster Themes 0.19.13:** Track with "Leave BMW's bottom strip clear" on: the theme's bottom edge is cut open under the Fuel box, so BMW's DSC OFF / 4WD text shows whole instead of losing its top. The red tip of BMW's speed-limit sign that peeked out under Rear right is covered. Not yet tested on a car.
 - **Cluster Themes 0.19.12:** Track redraws the speed every 100 ms instead of 200 ms. The version number goes up so the Store on the car sees a new build and installs it. Before, every push stayed 0.19.11, and Update kept the old copy. Not yet tested on a car.
